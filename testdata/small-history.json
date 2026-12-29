@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "cases": ["duplicate_charge", "refund_request", "cannot_sign_in", "late_delivery", "cancel_subscription"],
+  "must_run": [],
+  "runs": [
+    {
+      "id": "approved",
+      "dataset_version": "tickets-v1",
+      "grader_version": "labels-v1",
+      "results": [
+        {"case_id": "duplicate_charge", "outcome": "pass"},
+        {"case_id": "refund_request", "outcome": "pass"},
+        {"case_id": "cannot_sign_in", "outcome": "pass"},
+        {"case_id": "late_delivery", "outcome": "pass"},
+        {"case_id": "cancel_subscription", "outcome": "pass"}
+      ]
+    },
+    {
+      "id": "change-a",
+      "baseline_id": "approved",
+      "dataset_version": "tickets-v1",
+      "grader_version": "labels-v1",
+      "results": [
+        {"case_id": "refund_request", "outcome": "fail"},
+        {"case_id": "duplicate_charge", "outcome": "fail"},
+        {"case_id": "cannot_sign_in", "outcome": "pass"},
+        {"case_id": "late_delivery", "outcome": "pass"},
+        {"case_id": "cancel_subscription", "outcome": "pass"}
+      ]
+    },
+    {
+      "id": "change-b",
+      "baseline_id": "approved",
+      "dataset_version": "tickets-v1",
+      "grader_version": "labels-v1",
+      "results": [
+        {"case_id": "duplicate_charge", "outcome": "fail"},
+        {"case_id": "refund_request", "outcome": "pass"},
+        {"case_id": "cannot_sign_in", "outcome": "pass"},
+        {"case_id": "late_delivery", "outcome": "error"},
+        {"case_id": "cancel_subscription", "outcome": "pass"}
+      ]
+    },
+    {
+      "id": "change-c",
+      "baseline_id": "approved",
+      "dataset_version": "tickets-v1",
+      "grader_version": "labels-v1",
+      "results": [
+        {"case_id": "duplicate_charge", "outcome": "pass"},
+        {"case_id": "refund_request", "outcome": "pass"},
+        {"case_id": "cannot_sign_in", "outcome": "fail"},
+        {"case_id": "late_delivery", "outcome": "pass"},
+        {"case_id": "cancel_subscription", "outcome": "pass"}
+      ]
+    }
+  ]
+}
