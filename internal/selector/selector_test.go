@@ -8,6 +8,8 @@ import (
 )
 
 func TestSelect(t *testing.T) {
+	// Billing and refund catch the same two changes, so they tie initially.
+	// After either is selected, login is the only case that adds coverage.
 	changes := []history.Change{
 		{ID: "change-a", RegressedCaseIDs: []string{"billing", "refund"}},
 		{ID: "change-b", RegressedCaseIDs: []string{"billing", "refund"}},

@@ -11,6 +11,7 @@ import (
 )
 
 func TestSelectFixture(t *testing.T) {
+	// Use the README fixture so tests check what a first-time user will see.
 	fixture := filepath.Join("..", "..", "testdata", "small-history.json")
 	var out bytes.Buffer
 	if err := run([]string{"select", "--max-tests", "2", fixture}, &out); err != nil {
@@ -27,6 +28,7 @@ func TestSelectFixture(t *testing.T) {
 		}
 	}
 
+	// Lower the budget to force a known miss and check the machine-readable output.
 	out.Reset()
 	if err := run([]string{"select", "--max-tests", "1", "--json", fixture}, &out); err != nil {
 		t.Fatal(err)

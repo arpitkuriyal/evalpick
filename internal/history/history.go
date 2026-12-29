@@ -1,3 +1,5 @@
+// Package history turns a versioned JSON file into baseline-to-candidate
+// comparisons that the selector can use.
 package history
 
 import (
@@ -11,30 +13,39 @@ import (
 // Limit the size of history accepted from files or other readers.
 const maxBytes = 16 << 20
 
+// IDs match the same case across runs and are printed in reports. Restrict
+// them to short, plain identifiers so whitespace or control characters
+// cannot alter the output.
 var validID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
+// Outcome is the status recorded by the evaluation runner for a single case.
 type Outcome string
 
 const (
 	Pass    Outcome = "pass"
-	Fail    Outcome = "fail"
+	Fail    Outcome = "fail" // The case ran and its assertion failed.
 	Skipped Outcome = "skipped"
-	Error   Outcome = "error"
+	Error   Outcome = "error" // The runner could not produce a verdict.
 )
 
+// result is one case outcome inside a run. CaseID is the join key between runs.
 type result struct {
 	CaseID  string  `json:"case_id"`
 	Outcome Outcome `json:"outcome"`
 }
 
+// run groups results from one evaluation. A run with an empty BaselineID can
+// serve as a reference without producing a candidate comparison of its own.
 type run struct {
 	ID             string   `json:"id"`
 	BaselineID     string   `json:"baseline_id,omitempty"`
-	DatasetVersion string   `json:"dataset_version"`
-	GraderVersion  string   `json:"grader_version"`
+	DatasetVersion string   `json:"dataset_version"` // Identifies the cases and their expected outputs.
+	GraderVersion  string   `json:"grader_version"`  // Identifies the rules that score the outputs.
 	Results        []result `json:"results"`
 }
 
+// document matches the JSON on disk. Cases defines the expected case IDs, so
+// comparisons can flag an omitted result even when both runs omit it.
 type document struct {
 	SchemaVersion int      `json:"schema_version"`
 	Cases         []string `json:"cases"`
@@ -45,15 +56,15 @@ type document struct {
 // Change describes one candidate run compared with its declared baseline.
 // A run can have confirmed regressions and unknown results at the same time.
 type Change struct {
-	ID               string
-	RegressedCaseIDs []string
-	UnknownCaseIDs   []string
+	ID               string   // Candidate run ID, used to count coverage once per change.
+	RegressedCaseIDs []string // Cases that passed on the baseline and failed on the candidate.
+	UnknownCaseIDs   []string // Cases without a usable outcome on at least one side.
 }
 
 // History holds the comparison results the selector needs.
 type History struct {
-	MustRun []string
-	Changes []Change
+	MustRun []string // Cases that use a budget slot regardless of past coverage.
+	Changes []Change // Candidate comparisons in the order they appeared in the file.
 }
 
 // Read validates one JSON history document and compares candidate runs with their baselines.
@@ -61,6 +72,7 @@ func Read(reader io.Reader) (History, error) {
 	// Read one extra byte to distinguish a file at the limit from one over it.
 	input := &io.LimitedReader{R: reader, N: maxBytes + 1}
 	decoder := json.NewDecoder(input)
+	// Reject typos in field names instead of silently dropping data.
 	decoder.DisallowUnknownFields()
 
 	var doc document
@@ -70,6 +82,8 @@ func Read(reader io.Reader) (History, error) {
 		}
 		return History{}, fmt.Errorf("decode history: %w", err)
 	}
+	// After decoding the first document, only trailing whitespace is allowed.
+	// A second decode should reach EOF without finding another JSON value.
 	err := decoder.Decode(new(json.RawMessage))
 	if input.N == 0 {
 		return History{}, fmt.Errorf("history exceeds %d bytes", maxBytes)
@@ -92,6 +106,7 @@ func (doc document) compareRuns() (History, error) {
 	if _, err := indexIDs(doc.MustRun, "must-run case"); err != nil {
 		return History{}, err
 	}
+	// A typo in must_run would otherwise reserve a slot for a nonexistent test.
 	for _, id := range doc.MustRun {
 		if _, exists := cases[id]; !exists {
 			return History{}, fmt.Errorf("must-run case %q is outside the case list", id)
@@ -102,7 +117,10 @@ func (doc document) compareRuns() (History, error) {
 		run
 		outcomes map[string]Outcome
 	}
+	// previous maps each validated run ID to its versions and outcomes, which
+	// a later candidate uses to find its declared baseline.
 	previous := make(map[string]recordedRun, len(doc.Runs))
+	// Sort a copy so reported case IDs are stable even if the input list is reordered.
 	caseIDs := slices.Clone(doc.Cases)
 	slices.Sort(caseIDs)
 	history := History{MustRun: doc.MustRun}
@@ -125,16 +143,21 @@ func (doc document) compareRuns() (History, error) {
 			if !exists {
 				return History{}, fmt.Errorf("run %q must reference an earlier baseline, got %q", current.ID, current.BaselineID)
 			}
+			// A changed fixture or grading rule can turn a pass into a fail on
+			// its own. Require matching versions before comparing the outcomes.
 			if current.DatasetVersion != baseline.DatasetVersion || current.GraderVersion != baseline.GraderVersion {
 				return History{}, fmt.Errorf("run %q and baseline %q have incompatible dataset or grader versions", current.ID, baseline.ID)
 			}
 			history.Changes = append(history.Changes, compare(current.ID, caseIDs, baseline.outcomes, outcomes))
 		}
+		// Store the run after validation so it can serve as a later baseline.
 		previous[current.ID] = recordedRun{run: current, outcomes: outcomes}
 	}
 	return history, nil
 }
 
+// indexIDs validates a list and makes a set for membership checks. kind names
+// the list in errors so the caller can find the field that needs correcting.
 func indexIDs(ids []string, kind string) (map[string]struct{}, error) {
 	index := make(map[string]struct{}, len(ids))
 	for _, id := range ids {
@@ -156,6 +179,7 @@ func (current run) indexOutcomes(cases map[string]struct{}) (map[string]Outcome,
 		if _, exists := cases[result.CaseID]; !exists {
 			return nil, fmt.Errorf("run %q contains unknown case ID %q", current.ID, result.CaseID)
 		}
+		// Duplicate rows could give the same case two different verdicts.
 		if _, exists := outcomes[result.CaseID]; exists {
 			return nil, fmt.Errorf("run %q has duplicate results for case %q", current.ID, result.CaseID)
 		}
@@ -169,6 +193,8 @@ func (current run) indexOutcomes(cases map[string]struct{}) (map[string]Outcome,
 	return outcomes, nil
 }
 
+// compare walks the expected cases so omitted rows are recorded as unknown.
+// A failure that was already present on the baseline adds no regression coverage.
 func compare(id string, caseIDs []string, baseline, candidate map[string]Outcome) Change {
 	change := Change{ID: id}
 	for _, caseID := range caseIDs {
@@ -184,6 +210,7 @@ func compare(id string, caseIDs []string, baseline, candidate map[string]Outcome
 	return change
 }
 
+// known reports whether the grader produced a usable pass or fail verdict.
 func known(outcome Outcome) bool {
 	return outcome == Pass || outcome == Fail
 }

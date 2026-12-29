@@ -7,6 +7,8 @@ import (
 )
 
 func TestReadComparesOnlyKnownResults(t *testing.T) {
+	// Only regression moves from an observed pass to an observed fail. The
+	// other rows cover an existing failure and four ways to get an unknown.
 	input := `{
 	  "schema_version":1,
 	  "cases":["regression","still_failing","missing","skipped","error","baseline_error"],
@@ -43,6 +45,8 @@ func TestReadComparesOnlyKnownResults(t *testing.T) {
 }
 
 func TestReadRejectsInvalidHistory(t *testing.T) {
+	// Start from one valid document, then change one field per test so each
+	// error can be traced to a specific validation rule.
 	const input = `{"schema_version":1,"cases":["ticket"],"must_run":["ticket"],"runs":[
 	  {"id":"base","dataset_version":"d1","grader_version":"g1","results":[]},
 	  {"id":"change","baseline_id":"base","dataset_version":"d1","grader_version":"g1",

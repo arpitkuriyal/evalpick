@@ -16,13 +16,17 @@ import (
 const usage = "Usage: eval-diet select --max-tests N [--json] HISTORY.json"
 
 func main() {
+	// Keep reports on stdout so users can redirect JSON to a file. Errors go
+	// to stderr and a nonzero exit status lets scripts detect failure.
 	if err := run(os.Args[1:], os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "eval-diet: %s\n", err)
 		os.Exit(1)
 	}
 }
 
-// run accepts arguments and an output writer so tests can exercise the CLI without a subprocess.
+// run handles the command, reads the history, and writes the requested report.
+// Taking arguments and an output writer lets tests exercise the same path
+// as the CLI without starting another process.
 func run(args []string, out io.Writer) error {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		_, err := fmt.Fprintln(out, usage)
@@ -32,7 +36,9 @@ func run(args []string, out io.Writer) error {
 		return errors.New(usage)
 	}
 	flags := flag.NewFlagSet("select", flag.ContinueOnError)
+	// Handle flag errors and help here so the CLI controls where they appear.
 	flags.SetOutput(io.Discard)
+	// The negative default distinguishes an omitted budget from a valid budget of zero.
 	maxTests := flags.Int("max-tests", -1, "maximum number of selected tests")
 	jsonOutput := flags.Bool("json", false, "write the selection report as JSON")
 	if err := flags.Parse(args[1:]); err != nil {
@@ -46,12 +52,16 @@ func run(args []string, out io.Writer) error {
 		return errors.New(usage)
 	}
 
+	// The single positional argument is the history file. Close it on every
+	// return after a successful open, including when validation fails.
 	file, err := os.Open(flags.Arg(0))
 	if err != nil {
 		return err
 	}
 	defer file.Close()
 
+	// The history package interprets runner outcomes. The selector works from
+	// those comparisons and can stay independent of the file format.
 	input, err := history.Read(file)
 	if err != nil {
 		return err
@@ -68,6 +78,8 @@ func run(args []string, out io.Writer) error {
 	return printReport(out, report)
 }
 
+// printReport formats the selector's report for a person reading the terminal.
+// Build the text in memory and return any error from writing it to the caller.
 func printReport(out io.Writer, report selector.Report) error {
 	var text strings.Builder
 	fmt.Fprintf(&text, "Selected %d tests (budget %d)\n", len(report.Selected), report.MaxTests)
