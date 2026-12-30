@@ -13,7 +13,8 @@ import (
 	"github.com/arpitkuriyal/evalpick/internal/selector"
 )
 
-const usage = "Usage: eval-diet select --max-tests N [--json] HISTORY.json"
+const selectUsage = "Usage: eval-diet select --max-tests N [--json] HISTORY.json"
+const usage = selectUsage + "\n       " + backtestUsage
 
 func main() {
 	// Keep reports on stdout so users can redirect JSON to a file. Errors go
@@ -32,24 +33,35 @@ func run(args []string, out io.Writer) error {
 		_, err := fmt.Fprintln(out, usage)
 		return err
 	}
-	if len(args) == 0 || args[0] != "select" {
+	if len(args) == 0 {
 		return errors.New(usage)
 	}
+	switch args[0] {
+	case "select":
+		return runSelect(args[1:], out)
+	case "backtest":
+		return runBacktest(args[1:], out)
+	default:
+		return errors.New(usage)
+	}
+}
+
+func runSelect(args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("select", flag.ContinueOnError)
 	// Handle flag errors and help here so the CLI controls where they appear.
 	flags.SetOutput(io.Discard)
 	// The negative default distinguishes an omitted budget from a valid budget of zero.
 	maxTests := flags.Int("max-tests", -1, "maximum number of selected tests")
 	jsonOutput := flags.Bool("json", false, "write the selection report as JSON")
-	if err := flags.Parse(args[1:]); err != nil {
+	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			_, err := fmt.Fprintln(out, usage)
+			_, err := fmt.Fprintln(out, selectUsage)
 			return err
 		}
 		return err
 	}
 	if flags.NArg() != 1 || *maxTests < 0 {
-		return errors.New(usage)
+		return errors.New(selectUsage)
 	}
 
 	// The single positional argument is the history file. Close it on every
@@ -71,11 +83,15 @@ func run(args []string, out io.Writer) error {
 		return err
 	}
 	if *jsonOutput {
-		encoder := json.NewEncoder(out)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(report)
+		return writeJSON(out, report)
 	}
 	return printReport(out, report)
+}
+
+func writeJSON(out io.Writer, report any) error {
+	encoder := json.NewEncoder(out)
+	encoder.SetIndent("", "  ")
+	return encoder.Encode(report)
 }
 
 // printReport formats the selector's report for a person reading the terminal.

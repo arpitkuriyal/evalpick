@@ -8,6 +8,8 @@ import (
 	"io"
 	"regexp"
 	"slices"
+	"strings"
+	"time"
 )
 
 // Limit the size of history accepted from files or other readers.
@@ -37,20 +39,29 @@ type result struct {
 // run groups results from one evaluation. A run with an empty BaselineID can
 // serve as a reference without producing a candidate comparison of its own.
 type run struct {
-	ID             string   `json:"id"`
-	BaselineID     string   `json:"baseline_id,omitempty"`
-	DatasetVersion string   `json:"dataset_version"` // Identifies the cases and their expected outputs.
-	GraderVersion  string   `json:"grader_version"`  // Identifies the rules that score the outputs.
-	Results        []result `json:"results"`
+	ID             string    `json:"id"`
+	BaselineID     string    `json:"baseline_id,omitempty"`
+	DatasetVersion string    `json:"dataset_version"`        // Identifies the cases and their expected outputs.
+	GraderVersion  string    `json:"grader_version"`         // Identifies the rules that score the outputs.
+	StartedAt      time.Time `json:"started_at,omitempty"`   // When the suite would have been chosen.
+	AvailableAt    time.Time `json:"available_at,omitempty"` // When the run's results could first inform a later choice.
+	Results        []result  `json:"results"`
+}
+
+// CaseMetadata labels individual regressions for the backtest report.
+type CaseMetadata struct {
+	Category string `json:"category"`
+	Severity string `json:"severity"`
 }
 
 // document matches the JSON on disk. Cases defines the expected case IDs, so
 // comparisons can flag an omitted result even when both runs omit it.
 type document struct {
-	SchemaVersion int      `json:"schema_version"`
-	Cases         []string `json:"cases"`
-	MustRun       []string `json:"must_run"`
-	Runs          []run    `json:"runs"`
+	SchemaVersion int                     `json:"schema_version"`
+	Cases         []string                `json:"cases"`
+	MustRun       []string                `json:"must_run"`
+	Runs          []run                   `json:"runs"`
+	CaseMetadata  map[string]CaseMetadata `json:"case_metadata,omitempty"`
 }
 
 // Change describes one candidate run compared with its declared baseline.
@@ -59,16 +70,55 @@ type Change struct {
 	ID               string   // Candidate run ID, used to count coverage once per change.
 	RegressedCaseIDs []string // Cases that passed on the baseline and failed on the candidate.
 	UnknownCaseIDs   []string // Cases without a usable outcome on at least one side.
+	FailedCaseIDs    []string // All candidate assertion failures, including existing failures.
+	DatasetVersion   string
+	GraderVersion    string
+	StartedAt        time.Time
+	AvailableAt      time.Time
 }
 
-// History holds the comparison results the selector needs.
+// History holds validated case IDs, labels, and candidate comparisons.
 type History struct {
-	MustRun []string // Cases that use a budget slot regardless of past coverage.
-	Changes []Change // Candidate comparisons in the order they appeared in the file.
+	MustRun      []string // Cases that use a budget slot regardless of past coverage.
+	Changes      []Change // File order for Read, availability order for ReadTimeline.
+	CaseIDs      []string // The full case pool, sorted by ID.
+	CaseMetadata map[string]CaseMetadata
 }
 
 // Read validates one JSON history document and compares candidate runs with their baselines.
 func Read(reader io.Reader) (History, error) {
+	doc, err := readDocument(reader)
+	if err != nil {
+		return History{}, err
+	}
+	return doc.compareRuns(false)
+}
+
+// ReadTimeline requires evaluation times and orders runs by result availability.
+// The selection-only command still accepts older files without timestamps.
+func ReadTimeline(reader io.Reader) (History, error) {
+	doc, err := readDocument(reader)
+	if err != nil {
+		return History{}, err
+	}
+	for _, run := range doc.Runs {
+		if run.AvailableAt.IsZero() {
+			return History{}, fmt.Errorf("run %q requires available_at for backtesting", run.ID)
+		}
+		if run.BaselineID != "" && (run.StartedAt.IsZero() || run.AvailableAt.Before(run.StartedAt)) {
+			return History{}, fmt.Errorf("candidate %q requires started_at at or before available_at", run.ID)
+		}
+	}
+	slices.SortStableFunc(doc.Runs, func(a, b run) int {
+		if order := a.AvailableAt.Compare(b.AvailableAt); order != 0 {
+			return order
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return doc.compareRuns(true)
+}
+
+func readDocument(reader io.Reader) (document, error) {
 	// Read one extra byte to distinguish a file at the limit from one over it.
 	input := &io.LimitedReader{R: reader, N: maxBytes + 1}
 	decoder := json.NewDecoder(input)
@@ -78,24 +128,24 @@ func Read(reader io.Reader) (History, error) {
 	var doc document
 	if err := decoder.Decode(&doc); err != nil {
 		if input.N == 0 {
-			return History{}, fmt.Errorf("history exceeds %d bytes", maxBytes)
+			return document{}, fmt.Errorf("history exceeds %d bytes", maxBytes)
 		}
-		return History{}, fmt.Errorf("decode history: %w", err)
+		return document{}, fmt.Errorf("decode history: %w", err)
 	}
 	// After decoding the first document, only trailing whitespace is allowed.
 	// A second decode should reach EOF without finding another JSON value.
 	err := decoder.Decode(new(json.RawMessage))
 	if input.N == 0 {
-		return History{}, fmt.Errorf("history exceeds %d bytes", maxBytes)
+		return document{}, fmt.Errorf("history exceeds %d bytes", maxBytes)
 	}
 	if err != io.EOF {
-		return History{}, fmt.Errorf("history must contain exactly one JSON document")
+		return document{}, fmt.Errorf("history must contain exactly one JSON document")
 	}
-	return doc.compareRuns()
+	return doc, nil
 }
 
 // compareRuns indexes runs in input order so candidates can refer only to earlier baselines.
-func (doc document) compareRuns() (History, error) {
+func (doc document) compareRuns(chronological bool) (History, error) {
 	if doc.SchemaVersion != 1 {
 		return History{}, fmt.Errorf("unsupported history schema version %d", doc.SchemaVersion)
 	}
@@ -112,6 +162,14 @@ func (doc document) compareRuns() (History, error) {
 			return History{}, fmt.Errorf("must-run case %q is outside the case list", id)
 		}
 	}
+	for id, labels := range doc.CaseMetadata {
+		if _, exists := cases[id]; !exists {
+			return History{}, fmt.Errorf("metadata references unknown case ID %q", id)
+		}
+		if !validID.MatchString(labels.Category) || !validID.MatchString(labels.Severity) {
+			return History{}, fmt.Errorf("case %q requires plain category and severity identifiers", id)
+		}
+	}
 
 	type recordedRun struct {
 		run
@@ -123,7 +181,7 @@ func (doc document) compareRuns() (History, error) {
 	// Sort a copy so reported case IDs are stable even if the input list is reordered.
 	caseIDs := slices.Clone(doc.Cases)
 	slices.Sort(caseIDs)
-	history := History{MustRun: doc.MustRun}
+	history := History{MustRun: doc.MustRun, CaseIDs: caseIDs, CaseMetadata: doc.CaseMetadata}
 	for _, current := range doc.Runs {
 		if !validID.MatchString(current.ID) {
 			return History{}, fmt.Errorf("invalid run ID %q", current.ID)
@@ -143,12 +201,15 @@ func (doc document) compareRuns() (History, error) {
 			if !exists {
 				return History{}, fmt.Errorf("run %q must reference an earlier baseline, got %q", current.ID, current.BaselineID)
 			}
+			if chronological && !baseline.AvailableAt.Before(current.StartedAt) {
+				return History{}, fmt.Errorf("run %q baseline %q must be available before the candidate starts", current.ID, baseline.ID)
+			}
 			// A changed fixture or grading rule can turn a pass into a fail on
 			// its own. Require matching versions before comparing the outcomes.
 			if current.DatasetVersion != baseline.DatasetVersion || current.GraderVersion != baseline.GraderVersion {
 				return History{}, fmt.Errorf("run %q and baseline %q have incompatible dataset or grader versions", current.ID, baseline.ID)
 			}
-			history.Changes = append(history.Changes, compare(current.ID, caseIDs, baseline.outcomes, outcomes))
+			history.Changes = append(history.Changes, compare(current, caseIDs, baseline.outcomes, outcomes))
 		}
 		// Store the run after validation so it can serve as a later baseline.
 		previous[current.ID] = recordedRun{run: current, outcomes: outcomes}
@@ -195,10 +256,21 @@ func (current run) indexOutcomes(cases map[string]struct{}) (map[string]Outcome,
 
 // compare walks the expected cases so omitted rows are recorded as unknown.
 // A failure that was already present on the baseline adds no regression coverage.
-func compare(id string, caseIDs []string, baseline, candidate map[string]Outcome) Change {
-	change := Change{ID: id}
+func compare(current run, caseIDs []string, baseline, candidate map[string]Outcome) Change {
+	change := Change{
+		ID:             current.ID,
+		DatasetVersion: current.DatasetVersion,
+		GraderVersion:  current.GraderVersion,
+		StartedAt:      current.StartedAt,
+		AvailableAt:    current.AvailableAt,
+	}
 	for _, caseID := range caseIDs {
 		before, after := baseline[caseID], candidate[caseID]
+		// The previous-failures strategy uses the candidate's actual failures,
+		// even when a failure also existed on its baseline.
+		if after == Fail {
+			change.FailedCaseIDs = append(change.FailedCaseIDs, caseID)
+		}
 		switch {
 		// A missing map entry has the zero value. It is unknown, just like a skip or error.
 		case !known(before) || !known(after):
